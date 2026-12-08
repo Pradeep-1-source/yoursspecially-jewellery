@@ -4,7 +4,11 @@
  */
 
 $adminPageTitle = 'Order Fulfillment';
-require_once __DIR__ . '/includes/header.php';
+require_once dirname(__DIR__) . '/config/config.php';
+require_once dirname(__DIR__) . '/includes/auth.php';
+require_once __DIR__ . '/includes/order_actions.php';
+
+requireAdmin();
 
 $orderId = (int)($_GET['id'] ?? 0);
 if ($orderId <= 0) {
@@ -13,6 +17,19 @@ if ($orderId <= 0) {
 }
 
 $db = getDBConnection();
+
+// Handle Order Removal
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_order') {
+    if (!verifyCsrfToken($_POST['csrf_token'] ?? '')) {
+        setFlash('error', 'Security token invalid. Please reload and try again.');
+        header("Location: " . BASE_URL . "admin/order-details.php?id=" . $orderId);
+        exit;
+    }
+    $res = deleteOrderSafely($db, $orderId);
+    setFlash($res['success'] ? 'success' : 'error', $res['message']);
+    header("Location: " . BASE_URL . "admin/orders.php");
+    exit;
+}
 
 // Handle Status Updates
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_status'])) {
@@ -40,6 +57,8 @@ if (!$order) {
     exit;
 }
 
+require_once __DIR__ . '/includes/header.php';
+
 // Fetch order items with product SKU/image & variant info
 $itemStmt = $db->prepare("SELECT oi.*, COALESCE(pv.sku, p.sku) AS sku, p.main_image, p.slug 
                          FROM order_items oi 
@@ -55,15 +74,22 @@ $waMessage = urlencode("Hello " . $order['customer_name'] . ", this is YoursSpec
 $waLink = "https://wa.me/91" . $customerWaNumber . "?text=" . $waMessage;
 ?>
 
-<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
+<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 10px;">
     <a href="<?= BASE_URL ?>admin/orders.php" class="btn-admin btn-admin-outline">&larr; Back to All Orders</a>
-    <div style="display: flex; gap: 8px;">
+    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <a href="<?= $waLink ?>" target="_blank" class="btn-admin btn-admin-primary" style="background: #25D366;">
             Message Client on WhatsApp
         </a>
         <button type="button" onclick="window.print()" class="btn-admin btn-admin-outline">
             Print Packing Slip
         </button>
+        <form method="POST" action="<?= BASE_URL ?>admin/order-details.php?id=<?= $orderId ?>" style="display: inline; margin: 0;">
+            <?= csrfField() ?>
+            <input type="hidden" name="action" value="delete_order">
+            <button type="submit" class="btn-admin btn-admin-danger confirm-delete" data-confirm="Remove order <?= e($order['order_number']) ?> permanently? Any deducted stock will be restored.">
+                Remove Order
+            </button>
+        </form>
     </div>
 </div>
 

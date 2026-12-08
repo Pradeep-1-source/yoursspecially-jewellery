@@ -4,6 +4,24 @@
  */
 
 $adminPageTitle = 'Orders Management';
+require_once dirname(__DIR__) . '/config/config.php';
+require_once dirname(__DIR__) . '/includes/auth.php';
+require_once __DIR__ . '/includes/order_actions.php';
+
+requireAdmin();
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_order') {
+    if (!verifyCsrfToken($_POST['csrf_token'] ?? '')) {
+        setFlash('error', 'Security token invalid. Please reload and try again.');
+    } else {
+        $delId = (int)($_POST['order_id'] ?? 0);
+        $res = deleteOrderSafely(getDBConnection(), $delId);
+        setFlash($res['success'] ? 'success' : 'error', $res['message']);
+    }
+    header("Location: " . BASE_URL . "admin/orders.php");
+    exit;
+}
+
 require_once __DIR__ . '/includes/header.php';
 
 $search = trim($_GET['search'] ?? '');
@@ -126,9 +144,19 @@ try {
                                 </span>
                             </td>
                             <td>
-                                <a href="<?= BASE_URL ?>admin/order-details.php?id=<?= $o['id'] ?>" class="btn-admin btn-admin-primary btn-admin-sm">
-                                    Manage &rarr;
-                                </a>
+                                <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                                    <a href="<?= BASE_URL ?>admin/order-details.php?id=<?= $o['id'] ?>" class="btn-admin btn-admin-primary btn-admin-sm">
+                                        Manage &rarr;
+                                    </a>
+                                    <form method="POST" action="<?= BASE_URL ?>admin/orders.php" style="display: inline; margin: 0;">
+                                        <?= csrfField() ?>
+                                        <input type="hidden" name="action" value="delete_order">
+                                        <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                                        <button type="submit" class="btn-admin btn-admin-danger btn-admin-sm confirm-delete" data-confirm="Remove order <?= e($o['order_number']) ?>? Any deducted stock will be restored.">
+                                            Remove
+                                        </button>
+                                    </form>
+                                </div>
                             </td>
                         </tr>
                     <?php endforeach; ?>
