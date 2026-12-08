@@ -27,14 +27,18 @@ $adminPageTitle = $adminPageTitle ?? 'Boutique Management Portal';
 </head>
 <body class="admin-body">
 
+<!-- Mobile Sidebar Backdrop -->
+<div class="admin-sidebar-backdrop" id="adminSidebarBackdrop" onclick="toggleAdminSidebar(false)"></div>
+
 <!-- Sidebar Navigation -->
-<aside class="admin-sidebar">
+<aside class="admin-sidebar" id="adminSidebar">
     <div class="sidebar-brand">
         <img src="<?= BASE_URL ?>assets/images/logo.jpeg" alt="YoursSpecially">
-        <div>
+        <div style="flex-grow: 1;">
             <div class="sidebar-brand-text">YoursSpecially</div>
             <div style="font-size: 0.65rem; color: var(--admin-secondary); letter-spacing: 1.5px; text-transform: uppercase;">Admin Portal</div>
         </div>
+        <button type="button" class="admin-sidebar-close" onclick="toggleAdminSidebar(false)" aria-label="Close navigation">&times;</button>
     </div>
 
     <nav class="sidebar-nav">
@@ -61,6 +65,11 @@ $adminPageTitle = $adminPageTitle ?? 'Boutique Management Portal';
         <a href="<?= BASE_URL ?>admin/banners.php" class="sidebar-nav-item <?= ($currentPage == 'banners.php') ? 'active' : '' ?>">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
             <span>Hero Banners</span>
+        </a>
+
+        <a href="<?= BASE_URL ?>admin/coupons.php" class="sidebar-nav-item <?= ($currentPage == 'coupons.php') ? 'active' : '' ?>">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path><line x1="7" y1="7" x2="7.01" y2="7"></line></svg>
+            <span>Discount Coupons</span>
         </a>
 
         <a href="<?= BASE_URL ?>admin/customers.php" class="sidebar-nav-item <?= ($currentPage == 'customers.php') ? 'active' : '' ?>">
@@ -90,7 +99,12 @@ $adminPageTitle = $adminPageTitle ?? 'Boutique Management Portal';
 <div class="admin-main">
     <!-- Top Bar -->
     <header class="admin-header">
-        <h2 class="admin-page-title"><?= e($adminPageTitle) ?></h2>
+        <div style="display: flex; align-items: center; gap: 0.75rem;">
+            <button type="button" class="admin-mobile-toggle" onclick="toggleAdminSidebar(true)" aria-label="Open navigation">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+            </button>
+            <h2 class="admin-page-title"><?= e($adminPageTitle) ?></h2>
+        </div>
 
         <div class="admin-header-actions">
             <div class="admin-user-pill">

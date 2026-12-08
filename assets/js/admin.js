@@ -57,3 +57,16 @@ function initDeleteConfirmations() {
         });
     });
 }
+
+function toggleAdminSidebar(open) {
+    const sidebar = document.getElementById('adminSidebar');
+    const backdrop = document.getElementById('adminSidebarBackdrop');
+    if (!sidebar || !backdrop) return;
+    if (open) {
+        sidebar.classList.add('open');
+        backdrop.classList.add('open');
+    } else {
+        sidebar.classList.remove('open');
+        backdrop.classList.remove('open');
+    }
+}

@@ -27,6 +27,7 @@ header('Content-Type: application/json');
 require_once dirname(__DIR__) . '/config/config.php';
 require_once dirname(__DIR__) . '/payment/gateway.php';
 require_once dirname(__DIR__) . '/includes/auth.php';
+require_once dirname(__DIR__) . '/includes/coupon_helper.php';
 
 // Only allow POST requests
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -73,8 +74,9 @@ if (!$isValid) {
     if ($storeOrderId > 0) {
         try {
             $db = getDBConnection();
-            $fail = $db->prepare("UPDATE orders SET payment_status = 'Failed', updated_at = NOW() WHERE id = ?");
+            $fail = $db->prepare("UPDATE orders SET payment_status = 'Failed', updated_at = NOW() WHERE id = ? AND payment_status != 'Paid'");
             $fail->execute([$storeOrderId]);
+            releaseCouponUsage($db, $storeOrderId);
         } catch (Exception $e) {
             error_log("Failed to update failed order status: " . $e->getMessage());
         }
@@ -95,11 +97,15 @@ $redirectUrl = BASE_URL . 'order-success.php';
 if ($storeOrderId > 0) {
     try {
         $db = getDBConnection();
-        $stmt = $db->prepare("SELECT * FROM orders WHERE id = ? LIMIT 1");
+        $db->beginTransaction();
+
+        $stmt = $db->prepare("SELECT * FROM orders WHERE id = ? LIMIT 1 FOR UPDATE");
         $stmt->execute([$storeOrderId]);
         $order = $stmt->fetch();
 
         if ($order) {
+            $alreadyPaid = ($order['payment_status'] === 'Paid');
+
             // Update order as Paid and Confirmed
             try {
                 $upd = $db->prepare("UPDATE orders SET payment_status = 'Paid', order_status = 'Confirmed', transaction_id = ?, updated_at = NOW() WHERE id = ?");
@@ -109,31 +115,41 @@ if ($storeOrderId > 0) {
                 $upd->execute([$storeOrderId]);
             }
 
-            // Deduct stock for ordered items
-            $itemsStmt = $db->prepare("SELECT product_id, variant_id, quantity FROM order_items WHERE order_id = ?");
-            $itemsStmt->execute([$storeOrderId]);
-            $items = $itemsStmt->fetchAll();
+            // Mark coupon usage as completed (officially counted on successful payment)
+            markCouponUsageCompleted($db, $storeOrderId);
 
-            foreach ($items as $item) {
-                if (!empty($item['variant_id'])) {
-                    $varStockStmt = $db->prepare("UPDATE product_variants SET stock = GREATEST(0, stock - ?) WHERE id = ?");
-                    $varStockStmt->execute([$item['quantity'], $item['variant_id']]);
-                }
-                if (!empty($item['product_id'])) {
-                    $stockStmt = $db->prepare("UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?");
-                    $stockStmt->execute([$item['quantity'], $item['product_id']]);
+            // Deduct stock only once if not already marked Paid
+            if (!$alreadyPaid) {
+                $itemsStmt = $db->prepare("SELECT product_id, variant_id, quantity FROM order_items WHERE order_id = ?");
+                $itemsStmt->execute([$storeOrderId]);
+                $items = $itemsStmt->fetchAll();
+
+                foreach ($items as $item) {
+                    if (!empty($item['variant_id'])) {
+                        $varStockStmt = $db->prepare("UPDATE product_variants SET stock = GREATEST(0, stock - ?) WHERE id = ?");
+                        $varStockStmt->execute([$item['quantity'], $item['variant_id']]);
+                    }
+                    if (!empty($item['product_id'])) {
+                        $stockStmt = $db->prepare("UPDATE products SET stock = GREATEST(0, stock - ?) WHERE id = ?");
+                        $stockStmt->execute([$item['quantity'], $item['product_id']]);
+                    }
                 }
             }
 
-            // Clear user's active cart
+            // Clear user's active cart & applied coupon
             $cartId = getActiveCartId();
             $delCart = $db->prepare("DELETE FROM cart_items WHERE cart_id = ?");
             $delCart->execute([$cartId]);
-            unset($_SESSION['applied_coupon']);
+            unset($_SESSION['applied_coupon'], $_SESSION['pending_order_id'], $_SESSION['pending_order_number'], $_SESSION['pending_order_total']);
 
             $redirectUrl = BASE_URL . 'order-success.php?order=' . urlencode($order['order_number']);
         }
+
+        $db->commit();
     } catch (Exception $e) {
+        if (isset($db) && $db->inTransaction()) {
+            $db->rollBack();
+        }
         error_log("Database update on payment success error: " . $e->getMessage());
     }
 }

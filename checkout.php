@@ -5,6 +5,7 @@
 
 require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/coupon_helper.php';
 require_once __DIR__ . '/payment/gateway.php';
 
 $pageTitle = 'Secure Checkout | YoursSpeciallyJewellery';
@@ -46,19 +47,34 @@ try {
         $shippingCharge = 0.0;
     }
 
-    if ($appliedCoupon && $subtotal > 0) {
-        if ($appliedCoupon['discount_type'] === 'percentage') {
-            $calc = ($subtotal * $appliedCoupon['discount_value']) / 100;
-            if (!empty($appliedCoupon['maximum_discount']) && $calc > $appliedCoupon['maximum_discount']) {
-                $calc = $appliedCoupon['maximum_discount'];
-            }
-            $discountAmount = $calc;
+    $couponNotice = null;
+    if ($appliedCoupon && $subtotal > 0 && !empty($appliedCoupon['code'])) {
+        $identity = buildCouponCustomerIdentity($db);
+        $couponEval = validateAndComputeCoupon($db, $appliedCoupon['code'], $subtotal, $identity, $shippingCharge);
+        if (!empty($couponEval['valid'])) {
+            $discountAmount = $couponEval['discount_amount'];
+            $_SESSION['applied_coupon'] = [
+                'id' => $couponEval['coupon_id'],
+                'code' => $couponEval['code'],
+                'description' => $couponEval['description'],
+                'discount_type' => $couponEval['discount_type'],
+                'discount_value' => $couponEval['discount_value'],
+                'maximum_discount' => $couponEval['maximum_discount']
+            ];
+            $appliedCoupon = $_SESSION['applied_coupon'];
         } else {
-            $discountAmount = min($subtotal, $appliedCoupon['discount_value']);
+            unset($_SESSION['applied_coupon']);
+            $appliedCoupon = null;
+            $discountAmount = 0.0;
+            $couponNotice = $couponEval['message'] ?? 'Applied coupon is no longer valid.';
         }
+    } elseif ($appliedCoupon && $subtotal <= 0) {
+        unset($_SESSION['applied_coupon']);
+        $appliedCoupon = null;
+        $discountAmount = 0.0;
     }
 
-    $grandTotal = max(0, ($subtotal - $discountAmount + $shippingCharge));
+    $grandTotal = round(max(0, ($subtotal - $discountAmount + $shippingCharge)), 2);
 
     // Fetch saved address if customer is logged in
     $savedAddress = null;
@@ -127,75 +143,119 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $orderNumber = 'YSJ-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
             $customerId = currentCustomerId();
 
-            $fullAddress = sprintf(
-                "%s\n%s%s, %s - %s\n%s\nContact: %s",
-                $address1,
-                $address2 ? $address2 . "\n" : "",
-                $city,
-                $state,
-                $pincode,
-                $country,
-                $phone
-            );
+            // Server-side authoritative coupon re-validation with FOR UPDATE concurrency lock
+            $appliedCouponId = null;
+            $appliedCouponCode = null;
+            $discountAmount = 0.0;
+            $grandTotal = round(max(0, $subtotal + $shippingCharge), 2);
+            $couponCheck = null;
 
-            $orderStmt = $db->prepare("INSERT INTO orders 
-                (customer_id, order_number, subtotal, shipping_charge, discount, total_amount, payment_method, payment_status, order_status, customer_name, customer_phone, customer_email, shipping_address, created_at) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())");
-
-            $initialPaymentStatus = 'Pending';
-            $initialOrderStatus = 'Pending';
-
-            $orderStmt->execute([
-                $customerId,
-                $orderNumber,
-                $subtotal,
-                $shippingCharge,
-                $discountAmount,
-                $grandTotal,
-                $paymentMethod,
-                $initialPaymentStatus,
-                $initialOrderStatus,
-                $name,
-                $phone,
-                $email,
-                $fullAddress
+            $couponIdentity = buildCouponCustomerIdentity($db, [
+                'customer_id' => $customerId,
+                'email' => $email,
+                'phone' => $phone
             ]);
 
-            $newOrderId = (int)$db->lastInsertId();
+            if (!empty($_SESSION['applied_coupon']['code'])) {
+                $couponCheck = validateAndComputeCoupon(
+                    $db,
+                    $_SESSION['applied_coupon']['code'],
+                    $subtotal,
+                    $couponIdentity,
+                    $shippingCharge,
+                    true // Lock coupon row to prevent simultaneous over-use
+                );
 
-            // Insert each item into order_items
-            $itemInsStmt = $db->prepare("INSERT INTO order_items (order_id, product_id, variant_id, variant_info, product_name, quantity, price, subtotal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-
-            foreach ($cartItems as $ci) {
-                $lineSub = $ci['quantity'] * $ci['price'];
-                $itemInsStmt->execute([
-                    $newOrderId,
-                    $ci['product_id'],
-                    !empty($ci['variant_id']) ? $ci['variant_id'] : null,
-                    !empty($ci['variant_info']) ? $ci['variant_info'] : null,
-                    $ci['name'],
-                    $ci['quantity'],
-                    $ci['price'],
-                    $lineSub
-                ]);
-            }
-
-            // Save address to customer profile if logged in
-            if ($customerId) {
-                $addrCheck = $db->prepare("SELECT id FROM addresses WHERE customer_id = ? LIMIT 1");
-                $addrCheck->execute([$customerId]);
-                if (!$addrCheck->fetch()) {
-                    $insAddr = $db->prepare("INSERT INTO addresses (customer_id, name, phone, address_line_1, address_line_2, city, state, pincode, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                    $insAddr->execute([$customerId, $name, $phone, $address1, $address2, $city, $state, $pincode, $country]);
+                if (empty($couponCheck['valid'])) {
+                    $db->rollBack();
+                    unset($_SESSION['applied_coupon']);
+                    $appliedCoupon = null;
+                    $errors[] = $couponCheck['message'] ?? 'Applied coupon is invalid or has expired.';
+                } else {
+                    $appliedCouponId = $couponCheck['coupon_id'];
+                    $appliedCouponCode = $couponCheck['code'];
+                    $discountAmount = $couponCheck['discount_amount'];
+                    $grandTotal = $couponCheck['grand_total'];
                 }
             }
 
-            $db->commit();
+            if (empty($errors)) {
+                $fullAddress = sprintf(
+                    "%s\n%s%s, %s - %s\n%s\nContact: %s",
+                    $address1,
+                    $address2 ? $address2 . "\n" : "",
+                    $city,
+                    $state,
+                    $pincode,
+                    $country,
+                    $phone
+                );
 
-            // Online Payment Gateway Checkout: Render Payment Verification Screen
-            $_SESSION['pending_order_id'] = $newOrderId;
-            $_SESSION['pending_order_number'] = $orderNumber;
-            $_SESSION['pending_order_total'] = $grandTotal;
+                $orderStmt = $db->prepare("INSERT INTO orders 
+                    (customer_id, order_number, subtotal, shipping_charge, discount, coupon_id, coupon_code, total_amount, payment_method, payment_status, order_status, customer_name, customer_phone, customer_email, shipping_address, created_at) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())");
+
+                $initialPaymentStatus = 'Pending';
+                $initialOrderStatus = 'Pending';
+
+                $orderStmt->execute([
+                    $customerId,
+                    $orderNumber,
+                    $subtotal,
+                    $shippingCharge,
+                    $discountAmount,
+                    $appliedCouponId,
+                    $appliedCouponCode,
+                    $grandTotal,
+                    $paymentMethod,
+                    $initialPaymentStatus,
+                    $initialOrderStatus,
+                    $name,
+                    $phone,
+                    $email,
+                    $fullAddress
+                ]);
+
+                $newOrderId = (int)$db->lastInsertId();
+
+                // Reserve coupon usage inside locked transaction
+                if ($appliedCouponId && $couponCheck) {
+                    reserveCouponUsage($db, $couponCheck, $newOrderId, $couponIdentity, $discountAmount);
+                }
+
+                // Insert each item into order_items
+                $itemInsStmt = $db->prepare("INSERT INTO order_items (order_id, product_id, variant_id, variant_info, product_name, quantity, price, subtotal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+
+                foreach ($cartItems as $ci) {
+                    $lineSub = $ci['quantity'] * $ci['price'];
+                    $itemInsStmt->execute([
+                        $newOrderId,
+                        $ci['product_id'],
+                        !empty($ci['variant_id']) ? $ci['variant_id'] : null,
+                        !empty($ci['variant_info']) ? $ci['variant_info'] : null,
+                        $ci['name'],
+                        $ci['quantity'],
+                        $ci['price'],
+                        $lineSub
+                    ]);
+                }
+
+                // Save address to customer profile if logged in
+                if ($customerId) {
+                    $addrCheck = $db->prepare("SELECT id FROM addresses WHERE customer_id = ? LIMIT 1");
+                    $addrCheck->execute([$customerId]);
+                    if (!$addrCheck->fetch()) {
+                        $insAddr = $db->prepare("INSERT INTO addresses (customer_id, name, phone, address_line_1, address_line_2, city, state, pincode, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                        $insAddr->execute([$customerId, $name, $phone, $address1, $address2, $city, $state, $pincode, $country]);
+                    }
+                }
+
+                $db->commit();
+
+                // Online Payment Gateway Checkout: Render Payment Verification Screen
+                $_SESSION['pending_order_id'] = $newOrderId;
+                $_SESSION['pending_order_number'] = $orderNumber;
+                $_SESSION['pending_order_total'] = $grandTotal;
 
                 // Proceed to payment gateway initiation
                 $gateway = getPaymentGateway();
@@ -247,6 +307,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <span>Customer Email:</span>
                                 <span style="font-weight: 500; color: #333;"><?= e($email) ?></span>
                             </div>
+                            <?php if ($discountAmount > 0): ?>
+                                <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem; color: #16A34A;">
+                                    <span>Coupon Discount (<?= e($appliedCouponCode ?? '') ?>):</span>
+                                    <strong>-<?= formatPrice($discountAmount) ?></strong>
+                                </div>
+                            <?php endif; ?>
                             <div style="border-top: 1px dashed var(--border-subtle); margin-top: 0.75rem; padding-top: 0.75rem; display: flex; justify-content: space-between; font-size: 1rem;">
                                 <strong style="color: var(--primary);">Total Payable:</strong>
                                 <strong style="color: var(--primary); font-size: 1.15rem;"><?= formatPrice($grandTotal) ?></strong>
@@ -282,7 +348,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </span>
                         </div>
 
-                        <a href="<?= BASE_URL ?>cart.php" style="font-size: 0.85rem; color: var(--text-muted); text-decoration: underline;">
+                        <a id="rzp-cancel-link" href="<?= BASE_URL ?>cart.php" style="font-size: 0.85rem; color: var(--text-muted); text-decoration: underline;">
                             Cancel and return to shopping bag
                         </a>
                     </div>
@@ -295,6 +361,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     const payBtn = document.getElementById('rzp-pay-button');
                     const btnText = document.getElementById('rzp-button-text');
                     const alertBox = document.getElementById('rzp-alert');
+                    const cancelLink = document.getElementById('rzp-cancel-link');
 
                     const config = {
                         keyId: <?= json_encode($keyId) ?>,
@@ -308,6 +375,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         customerEmail: <?= json_encode($email) ?>,
                         customerPhone: <?= json_encode($phone) ?>,
                         verifyUrl: <?= json_encode(BASE_URL . 'api/verify-payment.php') ?>,
+                        cancelUrl: <?= json_encode(BASE_URL . 'api/cancel-payment.php') ?>,
                         createOrderUrl: <?= json_encode(BASE_URL . 'api/create-order.php') ?>,
                         successUrl: <?= json_encode(BASE_URL . 'order-success.php?order=' . urlencode($orderNumber)) ?>
                     };
@@ -408,6 +476,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 const errDesc = (resp.error && resp.error.description) ? resp.error.description : 'Transaction was not completed.';
                                 showAlert('<strong>Payment Unsuccessful:</strong> ' + errDesc, 'error');
                                 resetButton('Retry Payment (' + config.grandTotalFormatted + ') →');
+                                fetch(config.cancelUrl, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ order_id: config.storeOrderId, reason: 'failed' })
+                                }).catch(function () {});
                             });
 
                             rzpInstance.open();
@@ -460,6 +533,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         launchRazorpay();
                     });
 
+                    if (cancelLink) {
+                        cancelLink.addEventListener('click', function (e) {
+                            e.preventDefault();
+                            fetch(config.cancelUrl, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ order_id: config.storeOrderId, reason: 'cancelled' }),
+                                keepalive: true
+                            }).finally(function () {
+                                window.location.href = cancelLink.href;
+                            });
+                        });
+                    }
+
                     // Automatically open Razorpay modal upon page load
                     if (window.Razorpay) {
                         setTimeout(launchRazorpay, 500);
@@ -469,6 +556,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <?php
                 require_once __DIR__ . '/includes/footer.php';
                 exit;
+            }
 
         } catch (Exception $e) {
             if ($db->inTransaction()) {
@@ -596,24 +684,43 @@ require_once __DIR__ . '/includes/header.php';
 
                     <div class="summary-line">
                         <span>Subtotal</span>
-                        <span><?= formatPrice($subtotal) ?></span>
+                        <span id="checkoutSubtotalDisplay"><?= formatPrice($subtotal) ?></span>
                     </div>
 
                     <div class="summary-line">
                         <span>Insured Delivery</span>
-                        <span><?= $shippingCharge > 0 ? formatPrice($shippingCharge) : '<strong style="color:#16A34A;">FREE</strong>' ?></span>
+                        <span id="checkoutShippingDisplay"><?= $shippingCharge > 0 ? formatPrice($shippingCharge) : '<strong style="color:#16A34A;">FREE</strong>' ?></span>
                     </div>
 
-                    <?php if ($discountAmount > 0): ?>
-                        <div class="summary-line" style="color: #16A34A;">
-                            <span>Promo Discount (<?= e($appliedCoupon['code']) ?>)</span>
-                            <span>-<?= formatPrice($discountAmount) ?></span>
-                        </div>
-                    <?php endif; ?>
+                    <div class="summary-line" id="checkoutDiscountRow" style="color: #16A34A; <?= ($discountAmount > 0 && $appliedCoupon) ? '' : 'display: none;' ?>">
+                        <span>Discount (<span id="checkoutDiscountCode"><?= e($appliedCoupon['code'] ?? '') ?></span>)</span>
+                        <span id="checkoutDiscountDisplay">-<?= formatPrice($discountAmount) ?></span>
+                    </div>
 
                     <div class="summary-total">
-                        <span>Grand Total</span>
-                        <span><?= formatPrice($grandTotal) ?></span>
+                        <span>Final Payable Amount</span>
+                        <span id="checkoutGrandTotalDisplay"><?= formatPrice($grandTotal) ?></span>
+                    </div>
+
+                    <!-- Discount Coupon Section (No nested form inside checkout form) -->
+                    <div style="margin-top: 1rem; margin-bottom: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--border-subtle);">
+                        <div style="font-size: 0.88rem; font-weight: 600; color: var(--primary); margin-bottom: 0.55rem;">
+                            Have a discount coupon?
+                        </div>
+
+                        <div id="checkoutCouponAlert" style="<?= !empty($couponNotice) ? '' : 'display: none;' ?> padding: 0.65rem 0.85rem; border-radius: 4px; font-size: 0.82rem; margin-bottom: 0.75rem; background: #FDF2F2; border: 1px solid #F8B4B4; color: #9B1C1C;">
+                            <?= e($couponNotice ?? '') ?>
+                        </div>
+
+                        <div id="checkoutCouponAppliedBox" style="<?= $appliedCoupon ? 'display: flex;' : 'display: none;' ?> align-items: center; justify-content: space-between; background: #DCFCE7; padding: 0.65rem 0.9rem; border-radius: 4px; font-size: 0.85rem; color: #166534; border: 1px solid #BBF7D0;">
+                            <span>Coupon <strong id="checkoutAppliedCodeLabel"><?= e($appliedCoupon['code'] ?? '') ?></strong> applied!</span>
+                            <button type="button" onclick="removeCheckoutCoupon()" style="background:none; border:none; color:#DC2626; cursor:pointer; font-weight:600;">Remove</button>
+                        </div>
+
+                        <div id="checkoutCouponForm" style="<?= $appliedCoupon ? 'display: none;' : 'display: flex;' ?> gap: 6px;">
+                            <input type="text" id="checkoutCouponInput" placeholder="Enter coupon code" oninput="this.value = this.value.toUpperCase();" onkeydown="if (event.key === 'Enter') { event.preventDefault(); applyCheckoutCoupon(); }" style="flex-grow: 1; padding: 0.65rem 0.85rem; border: 1px solid var(--border-subtle); border-radius: 4px; font-size: 0.85rem; text-transform: uppercase;">
+                            <button type="button" id="checkoutApplyCouponBtn" onclick="applyCheckoutCoupon()" class="btn btn-outline btn-sm">Apply</button>
+                        </div>
                     </div>
 
                     <button type="submit" class="btn btn-primary btn-block" style="padding: 1rem;">
@@ -643,5 +750,114 @@ require_once __DIR__ . '/includes/header.php';
     }
 }
 </style>
+
+<script>
+function showCheckoutCouponAlert(message, isSuccess) {
+    const alertBox = document.getElementById('checkoutCouponAlert');
+    if (!alertBox) return;
+    if (!message) {
+        alertBox.style.display = 'none';
+        return;
+    }
+    alertBox.style.display = 'block';
+    if (isSuccess) {
+        alertBox.style.background = '#F0FDF4';
+        alertBox.style.border = '1px solid #BBF7D0';
+        alertBox.style.color = '#166534';
+    } else {
+        alertBox.style.background = '#FDF2F2';
+        alertBox.style.border = '1px solid #F8B4B4';
+        alertBox.style.color = '#9B1C1C';
+    }
+    alertBox.textContent = message;
+}
+
+function updateCheckoutSummaryDOM(data) {
+    if (data.subtotal_formatted) {
+        document.getElementById('checkoutSubtotalDisplay').textContent = data.subtotal_formatted;
+    }
+    if (data.shipping_formatted) {
+        const shipEl = document.getElementById('checkoutShippingDisplay');
+        shipEl.innerHTML = data.shipping_formatted === 'FREE'
+            ? '<strong style="color:#16A34A;">FREE</strong>'
+            : data.shipping_formatted;
+    }
+    const discountRow = document.getElementById('checkoutDiscountRow');
+    if (data.discount_amount && data.discount_amount > 0) {
+        document.getElementById('checkoutDiscountCode').textContent = data.coupon_code || '';
+        document.getElementById('checkoutDiscountDisplay').textContent = '-' + data.discount_formatted;
+        discountRow.style.display = 'flex';
+    } else {
+        discountRow.style.display = 'none';
+    }
+    if (data.grand_total_formatted) {
+        document.getElementById('checkoutGrandTotalDisplay').textContent = data.grand_total_formatted;
+    }
+}
+
+function applyCheckoutCoupon() {
+    const input = document.getElementById('checkoutCouponInput');
+    const code = input.value.trim().toUpperCase();
+    if (!code) {
+        showCheckoutCouponAlert('Please enter a coupon code.', false);
+        return;
+    }
+
+    const btn = document.getElementById('checkoutApplyCouponBtn');
+    btn.disabled = true;
+    btn.textContent = 'Applying...';
+
+    const formData = new FormData();
+    formData.append('action', 'apply_coupon');
+    formData.append('coupon_code', code);
+
+    const emailEl = document.getElementById('customerEmail');
+    const phoneEl = document.getElementById('customerPhone');
+    if (emailEl && emailEl.value.trim()) {
+        formData.append('customer_email', emailEl.value.trim());
+    }
+    if (phoneEl && phoneEl.value.trim()) {
+        formData.append('customer_phone', phoneEl.value.trim());
+    }
+
+    fetch('<?= BASE_URL ?>api/cart.php', { method: 'POST', body: formData })
+    .then(r => r.json())
+    .then(d => {
+        btn.disabled = false;
+        btn.textContent = 'Apply';
+        if (d.success) {
+            updateCheckoutSummaryDOM(d);
+            document.getElementById('checkoutAppliedCodeLabel').textContent = d.coupon_code;
+            document.getElementById('checkoutCouponAppliedBox').style.display = 'flex';
+            document.getElementById('checkoutCouponForm').style.display = 'none';
+            showCheckoutCouponAlert(d.message, true);
+        } else {
+            showCheckoutCouponAlert(d.message || 'Unable to apply coupon.', false);
+        }
+    })
+    .catch(() => {
+        btn.disabled = false;
+        btn.textContent = 'Apply';
+        showCheckoutCouponAlert('Network error applying coupon. Please try again.', false);
+    });
+}
+
+function removeCheckoutCoupon() {
+    const formData = new FormData();
+    formData.append('action', 'remove_coupon');
+
+    fetch('<?= BASE_URL ?>api/cart.php', { method: 'POST', body: formData })
+    .then(r => r.json())
+    .then(d => {
+        if (d.success) {
+            updateCheckoutSummaryDOM(d);
+            document.getElementById('checkoutCouponInput').value = '';
+            document.getElementById('checkoutCouponAppliedBox').style.display = 'none';
+            document.getElementById('checkoutCouponForm').style.display = 'flex';
+            showCheckoutCouponAlert('Coupon removed from your order.', false);
+        }
+    });
+}
+</script>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

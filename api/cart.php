@@ -6,6 +6,7 @@
 header('Content-Type: application/json');
 require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/coupon_helper.php';
 
 $action = $_POST['action'] ?? $_GET['action'] ?? '';
 
@@ -196,54 +197,96 @@ try {
             exit;
 
         case 'apply_coupon':
-            $code = strtoupper(trim($_POST['coupon_code'] ?? ''));
+            $code = normalizeCouponCode($_POST['coupon_code'] ?? '');
 
-            if (empty($code)) {
+            if ($code === '') {
                 echo json_encode(['success' => false, 'message' => 'Please enter a coupon code.']);
                 exit;
             }
 
-            $today = date('Y-m-d');
-            $cStmt = $db->prepare("SELECT * FROM coupons WHERE code = ? AND status = 1 AND (start_date IS NULL OR start_date <= ?) AND (end_date IS NULL OR end_date >= ?) LIMIT 1");
-            $cStmt->execute([$code, $today, $today]);
-            $coupon = $cStmt->fetch();
-
-            if (!$coupon) {
-                echo json_encode(['success' => false, 'message' => 'Invalid or expired promo code.']);
-                exit;
-            }
-
-            // Calculate current subtotal
-            $subStmt = $db->prepare("SELECT SUM(quantity * price) AS subtotal FROM cart_items WHERE cart_id = ?");
-            $subStmt->execute([$cartId]);
-            $subtotal = (float)$subStmt->fetchColumn();
-
-            if ($subtotal < (float)$coupon['minimum_order']) {
+            // Prevent stacking multiple coupons unless user removes the existing one first
+            if (!empty($_SESSION['applied_coupon']['code']) && normalizeCouponCode($_SESSION['applied_coupon']['code']) !== $code) {
                 echo json_encode([
                     'success' => false,
-                    'message' => 'Minimum order amount of ' . formatPrice($coupon['minimum_order']) . ' required for coupon ' . $code . '.'
+                    'message' => 'Coupon ' . $_SESSION['applied_coupon']['code'] . ' is already applied. Remove it before applying another coupon.'
                 ]);
                 exit;
             }
 
-            // Store applied coupon in session
+            // Calculate current cart subtotal strictly from DB
+            $subStmt = $db->prepare("SELECT COALESCE(SUM(quantity * price), 0) AS subtotal FROM cart_items WHERE cart_id = ?");
+            $subStmt->execute([$cartId]);
+            $subtotal = (float)$subStmt->fetchColumn();
+
+            if ($subtotal <= 0) {
+                echo json_encode(['success' => false, 'message' => 'Your shopping bag is empty.']);
+                exit;
+            }
+
+            $identity = buildCouponCustomerIdentity($db, [
+                'email' => $_POST['customer_email'] ?? '',
+                'phone' => $_POST['customer_phone'] ?? ''
+            ]);
+
+            $result = validateAndComputeCoupon($db, $code, $subtotal, $identity);
+
+            if (empty($result['valid'])) {
+                echo json_encode([
+                    'success' => false,
+                    'message' => $result['message'] ?? 'Unable to apply this coupon.'
+                ]);
+                exit;
+            }
+
+            // Store validated coupon reference in session (discount will still be recomputed on server at checkout)
             $_SESSION['applied_coupon'] = [
-                'id' => $coupon['id'],
-                'code' => $coupon['code'],
-                'discount_type' => $coupon['discount_type'],
-                'discount_value' => (float)$coupon['discount_value'],
-                'maximum_discount' => (float)($coupon['maximum_discount'] ?? 0)
+                'id' => $result['coupon_id'],
+                'code' => $result['code'],
+                'description' => $result['description'],
+                'discount_type' => $result['discount_type'],
+                'discount_value' => $result['discount_value'],
+                'maximum_discount' => $result['maximum_discount']
             ];
 
             echo json_encode([
                 'success' => true,
-                'message' => 'Coupon ' . $code . ' applied successfully!'
+                'message' => $result['message'],
+                'coupon_code' => $result['code'],
+                'subtotal' => $subtotal,
+                'discount_amount' => $result['discount_amount'],
+                'shipping_charge' => $result['shipping_charge'],
+                'grand_total' => $result['grand_total'],
+                'subtotal_formatted' => formatPrice($subtotal),
+                'discount_formatted' => formatPrice($result['discount_amount']),
+                'shipping_formatted' => $result['shipping_charge'] > 0 ? formatPrice($result['shipping_charge']) : 'FREE',
+                'grand_total_formatted' => formatPrice($result['grand_total'])
             ]);
             exit;
 
         case 'remove_coupon':
             unset($_SESSION['applied_coupon']);
-            echo json_encode(['success' => true, 'message' => 'Coupon removed.']);
+
+            $subStmt = $db->prepare("SELECT COALESCE(SUM(quantity * price), 0) AS subtotal FROM cart_items WHERE cart_id = ?");
+            $subStmt->execute([$cartId]);
+            $subtotal = (float)$subStmt->fetchColumn();
+
+            $shippingFlat = (float)getSetting('shipping_flat_rate', '99.00');
+            $freeThreshold = (float)getSetting('free_shipping_threshold', '999.00');
+            $shippingCharge = ($subtotal >= $freeThreshold || $subtotal <= 0) ? 0.0 : $shippingFlat;
+            $grandTotal = round(max(0.0, $subtotal + $shippingCharge), 2);
+
+            echo json_encode([
+                'success' => true,
+                'message' => 'Coupon removed.',
+                'subtotal' => $subtotal,
+                'discount_amount' => 0.0,
+                'shipping_charge' => $shippingCharge,
+                'grand_total' => $grandTotal,
+                'subtotal_formatted' => formatPrice($subtotal),
+                'discount_formatted' => formatPrice(0),
+                'shipping_formatted' => $shippingCharge > 0 ? formatPrice($shippingCharge) : 'FREE',
+                'grand_total_formatted' => formatPrice($grandTotal)
+            ]);
             exit;
 
         default:

@@ -11,7 +11,8 @@
     # Prevent direct access to critical configuration and include files
     RewriteRule ^config/ - [F,L,NC]
     RewriteRule ^includes/ - [F,L,NC]
-    RewriteRule ^database\.sql$ - [F,L,NC]
+    RewriteRule ^migrations/ - [F,L,NC]
+    RewriteRule \.sql$ - [F,L,NC]
     RewriteRule ^\.env$ - [F,L,NC]
     RewriteRule ^README.*\.md$ - [F,L,NC]
 

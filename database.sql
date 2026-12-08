@@ -187,8 +187,11 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `subtotal` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `shipping_charge` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
   `discount` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `coupon_id` INT UNSIGNED DEFAULT NULL,
+  `coupon_code` VARCHAR(50) DEFAULT NULL,
   `total_amount` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-  `payment_method` VARCHAR(50) NOT NULL DEFAULT 'cod',
+  `payment_method` VARCHAR(50) NOT NULL DEFAULT 'online',
+  `transaction_id` VARCHAR(100) DEFAULT NULL,
   `payment_status` ENUM('Pending','Paid','Failed','Refunded') NOT NULL DEFAULT 'Pending',
   `order_status` ENUM('Pending','Confirmed','Processing','Shipped','Delivered','Cancelled') NOT NULL DEFAULT 'Pending',
   `customer_name` VARCHAR(120) NOT NULL,
@@ -252,6 +255,7 @@ CREATE TABLE IF NOT EXISTS `banners` (
 CREATE TABLE IF NOT EXISTS `coupons` (
   `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
   `code` VARCHAR(50) NOT NULL UNIQUE,
+  `description` VARCHAR(255) DEFAULT NULL,
   `discount_type` ENUM('percentage','fixed') NOT NULL DEFAULT 'percentage',
   `discount_value` DECIMAL(10,2) NOT NULL,
   `minimum_order` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
@@ -259,10 +263,38 @@ CREATE TABLE IF NOT EXISTS `coupons` (
   `start_date` DATE DEFAULT NULL,
   `end_date` DATE DEFAULT NULL,
   `usage_limit` INT DEFAULT NULL,
+  `per_customer_limit` INT DEFAULT NULL,
   `status` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   INDEX `idx_coupon_code` (`code`),
   INDEX `idx_coupon_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+-- 12b. Coupon Usages Table
+-- --------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `coupon_usages` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `coupon_id` INT UNSIGNED NOT NULL,
+  `coupon_code` VARCHAR(50) NOT NULL,
+  `order_id` INT UNSIGNED NOT NULL,
+  `customer_id` INT UNSIGNED DEFAULT NULL,
+  `customer_email` VARCHAR(150) DEFAULT NULL,
+  `customer_phone` VARCHAR(20) DEFAULT NULL,
+  `discount_amount` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `status` ENUM('reserved','completed','released') NOT NULL DEFAULT 'reserved',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uniq_cu_order` (`order_id`),
+  INDEX `idx_cu_coupon_status` (`coupon_id`, `status`),
+  INDEX `idx_cu_customer` (`customer_id`),
+  INDEX `idx_cu_email` (`customer_email`),
+  INDEX `idx_cu_phone` (`customer_phone`),
+  CONSTRAINT `fk_cu_coupon` FOREIGN KEY (`coupon_id`) REFERENCES `coupons` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_cu_order` FOREIGN KEY (`order_id`) REFERENCES `orders` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------

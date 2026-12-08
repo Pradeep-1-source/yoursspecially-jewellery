@@ -121,7 +121,7 @@ $waLink = "https://wa.me/91" . $customerWaNumber . "?text=" . $waMessage;
                     </div>
                     <?php if ($order['discount'] > 0): ?>
                         <div style="display: flex; justify-content: space-between; color: #16A34A;">
-                            <span>Discount:</span>
+                            <span>Discount<?= !empty($order['coupon_code']) ? ' (' . e($order['coupon_code']) . ')' : '' ?>:</span>
                             <span>-<?= formatPrice($order['discount']) ?></span>
                         </div>
                     <?php endif; ?>

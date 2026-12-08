@@ -5,6 +5,7 @@
 
 require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/coupon_helper.php';
 
 $pageTitle = 'Shopping Bag | YoursSpeciallyJewellery';
 $metaDescription = 'Review your curated luxury jewellery selections, apply promotional vouchers, and proceed to bespoke checkout.';
@@ -40,20 +41,35 @@ try {
         $shippingCharge = 0.0;
     }
 
-    // Coupon discount calculation
-    if ($appliedCoupon && $subtotal > 0) {
-        if ($appliedCoupon['discount_type'] === 'percentage') {
-            $calc = ($subtotal * $appliedCoupon['discount_value']) / 100;
-            if (!empty($appliedCoupon['maximum_discount']) && $calc > $appliedCoupon['maximum_discount']) {
-                $calc = $appliedCoupon['maximum_discount'];
-            }
-            $discountAmount = $calc;
+    $couponNotice = null;
+    // Server-side re-validation of applied coupon
+    if ($appliedCoupon && $subtotal > 0 && !empty($appliedCoupon['code'])) {
+        $identity = buildCouponCustomerIdentity($db);
+        $couponEval = validateAndComputeCoupon($db, $appliedCoupon['code'], $subtotal, $identity, $shippingCharge);
+        if (!empty($couponEval['valid'])) {
+            $discountAmount = $couponEval['discount_amount'];
+            $_SESSION['applied_coupon'] = [
+                'id' => $couponEval['coupon_id'],
+                'code' => $couponEval['code'],
+                'description' => $couponEval['description'],
+                'discount_type' => $couponEval['discount_type'],
+                'discount_value' => $couponEval['discount_value'],
+                'maximum_discount' => $couponEval['maximum_discount']
+            ];
+            $appliedCoupon = $_SESSION['applied_coupon'];
         } else {
-            $discountAmount = min($subtotal, $appliedCoupon['discount_value']);
+            unset($_SESSION['applied_coupon']);
+            $appliedCoupon = null;
+            $discountAmount = 0.0;
+            $couponNotice = $couponEval['message'] ?? 'Applied coupon is no longer valid.';
         }
+    } elseif ($appliedCoupon && $subtotal <= 0) {
+        unset($_SESSION['applied_coupon']);
+        $appliedCoupon = null;
+        $discountAmount = 0.0;
     }
 
-    $grandTotal = max(0, ($subtotal - $discountAmount + $shippingCharge));
+    $grandTotal = round(max(0, ($subtotal - $discountAmount + $shippingCharge)), 2);
 
 } catch (Exception $e) {
     error_log("Cart load error: " . $e->getMessage());
@@ -174,39 +190,43 @@ require_once __DIR__ . '/includes/header.php';
 
                     <div class="summary-line">
                         <span>Items Subtotal</span>
-                        <span><?= formatPrice($subtotal) ?></span>
+                        <span id="cartSubtotalDisplay"><?= formatPrice($subtotal) ?></span>
                     </div>
 
                     <div class="summary-line">
                         <span>Insured Delivery</span>
-                        <span><?= $shippingCharge > 0 ? formatPrice($shippingCharge) : '<strong style="color:#16A34A;">FREE</strong>' ?></span>
+                        <span id="cartShippingDisplay"><?= $shippingCharge > 0 ? formatPrice($shippingCharge) : '<strong style="color:#16A34A;">FREE</strong>' ?></span>
                     </div>
 
-                    <?php if ($discountAmount > 0): ?>
-                        <div class="summary-line" style="color: #16A34A;">
-                            <span>Promo Voucher (<?= e($appliedCoupon['code']) ?>)</span>
-                            <span>-<?= formatPrice($discountAmount) ?></span>
-                        </div>
-                    <?php endif; ?>
+                    <div class="summary-line" id="cartDiscountRow" style="color: #16A34A; <?= ($discountAmount > 0 && $appliedCoupon) ? '' : 'display: none;' ?>">
+                        <span>Discount (<span id="cartDiscountCode"><?= e($appliedCoupon['code'] ?? '') ?></span>)</span>
+                        <span id="cartDiscountDisplay">-<?= formatPrice($discountAmount) ?></span>
+                    </div>
 
                     <div class="summary-total">
-                        <span>Estimated Total</span>
-                        <span><?= formatPrice($grandTotal) ?></span>
+                        <span>Final Payable Amount</span>
+                        <span id="cartGrandTotalDisplay"><?= formatPrice($grandTotal) ?></span>
                     </div>
 
                     <!-- Promo Code Form -->
                     <div style="margin-bottom: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--border-subtle);">
-                        <?php if ($appliedCoupon): ?>
-                            <div style="display: flex; align-items: center; justify-content: space-between; background: #DCFCE7; padding: 0.6rem 1rem; border-radius: 4px; font-size: 0.85rem; color: #166534;">
-                                <span>Coupon <strong><?= e($appliedCoupon['code']) ?></strong> applied!</span>
-                                <button type="button" onclick="removeCoupon()" style="background:none; border:none; color:#DC2626; cursor:pointer; font-weight:600;">Remove</button>
-                            </div>
-                        <?php else: ?>
-                            <form onsubmit="applyCoupon(event)" style="display: flex; gap: 6px;">
-                                <input type="text" id="couponCodeInput" placeholder="Promo Voucher Code" style="flex-grow: 1; padding: 0.65rem 0.85rem; border: 1px solid var(--border-subtle); border-radius: 4px; font-size: 0.85rem; text-transform: uppercase;">
-                                <button type="submit" class="btn btn-outline btn-sm">Apply</button>
-                            </form>
-                        <?php endif; ?>
+                        <div style="font-size: 0.88rem; font-weight: 600; color: var(--primary); margin-bottom: 0.6rem;">
+                            Have a discount coupon?
+                        </div>
+
+                        <div id="cartCouponAlert" style="<?= !empty($couponNotice) ? '' : 'display: none;' ?> padding: 0.65rem 0.85rem; border-radius: 4px; font-size: 0.82rem; margin-bottom: 0.75rem; background: #FDF2F2; border: 1px solid #F8B4B4; color: #9B1C1C;">
+                            <?= e($couponNotice ?? '') ?>
+                        </div>
+
+                        <div id="cartCouponAppliedBox" style="<?= $appliedCoupon ? 'display: flex;' : 'display: none;' ?> align-items: center; justify-content: space-between; background: #DCFCE7; padding: 0.65rem 0.9rem; border-radius: 4px; font-size: 0.85rem; color: #166534; border: 1px solid #BBF7D0;">
+                            <span>Coupon <strong id="cartAppliedCodeLabel"><?= e($appliedCoupon['code'] ?? '') ?></strong> applied!</span>
+                            <button type="button" onclick="removeCoupon()" style="background:none; border:none; color:#DC2626; cursor:pointer; font-weight:600;">Remove</button>
+                        </div>
+
+                        <form id="cartCouponForm" onsubmit="applyCoupon(event)" style="<?= $appliedCoupon ? 'display: none;' : 'display: flex;' ?> gap: 6px;">
+                            <input type="text" id="couponCodeInput" placeholder="Enter coupon code" oninput="this.value = this.value.toUpperCase();" style="flex-grow: 1; padding: 0.65rem 0.85rem; border: 1px solid var(--border-subtle); border-radius: 4px; font-size: 0.85rem; text-transform: uppercase;">
+                            <button type="submit" id="applyCouponBtn" class="btn btn-outline btn-sm">Apply</button>
+                        </form>
                     </div>
 
                     <a href="<?= BASE_URL ?>checkout.php" class="btn btn-primary btn-block">
@@ -252,10 +272,61 @@ function removeItem(itemId) {
     .then(() => window.location.reload());
 }
 
+function showCartCouponAlert(message, isSuccess) {
+    const alertBox = document.getElementById('cartCouponAlert');
+    if (!alertBox) return;
+    if (!message) {
+        alertBox.style.display = 'none';
+        return;
+    }
+    alertBox.style.display = 'block';
+    if (isSuccess) {
+        alertBox.style.background = '#F0FDF4';
+        alertBox.style.border = '1px solid #BBF7D0';
+        alertBox.style.color = '#166534';
+    } else {
+        alertBox.style.background = '#FDF2F2';
+        alertBox.style.border = '1px solid #F8B4B4';
+        alertBox.style.color = '#9B1C1C';
+    }
+    alertBox.textContent = message;
+}
+
+function updateCartSummaryDOM(data) {
+    if (data.subtotal_formatted) {
+        document.getElementById('cartSubtotalDisplay').textContent = data.subtotal_formatted;
+    }
+    if (data.shipping_formatted) {
+        const shipEl = document.getElementById('cartShippingDisplay');
+        shipEl.innerHTML = data.shipping_formatted === 'FREE'
+            ? '<strong style="color:#16A34A;">FREE</strong>'
+            : data.shipping_formatted;
+    }
+    const discountRow = document.getElementById('cartDiscountRow');
+    if (data.discount_amount && data.discount_amount > 0) {
+        document.getElementById('cartDiscountCode').textContent = data.coupon_code || '';
+        document.getElementById('cartDiscountDisplay').textContent = '-' + data.discount_formatted;
+        discountRow.style.display = 'flex';
+    } else {
+        discountRow.style.display = 'none';
+    }
+    if (data.grand_total_formatted) {
+        document.getElementById('cartGrandTotalDisplay').textContent = data.grand_total_formatted;
+    }
+}
+
 function applyCoupon(e) {
     e.preventDefault();
-    const code = document.getElementById('couponCodeInput').value.trim();
-    if (!code) return;
+    const input = document.getElementById('couponCodeInput');
+    const code = input.value.trim().toUpperCase();
+    if (!code) {
+        showCartCouponAlert('Please enter a coupon code.', false);
+        return;
+    }
+
+    const btn = document.getElementById('applyCouponBtn');
+    btn.disabled = true;
+    btn.textContent = 'Applying...';
 
     const formData = new FormData();
     formData.append('action', 'apply_coupon');
@@ -264,11 +335,22 @@ function applyCoupon(e) {
     fetch('api/cart.php', { method: 'POST', body: formData })
     .then(r => r.json())
     .then(d => {
+        btn.disabled = false;
+        btn.textContent = 'Apply';
         if (d.success) {
-            window.location.reload();
+            updateCartSummaryDOM(d);
+            document.getElementById('cartAppliedCodeLabel').textContent = d.coupon_code;
+            document.getElementById('cartCouponAppliedBox').style.display = 'flex';
+            document.getElementById('cartCouponForm').style.display = 'none';
+            showCartCouponAlert(d.message, true);
         } else {
-            alert(d.message);
+            showCartCouponAlert(d.message || 'Unable to apply coupon.', false);
         }
+    })
+    .catch(() => {
+        btn.disabled = false;
+        btn.textContent = 'Apply';
+        showCartCouponAlert('Network error applying coupon. Please try again.', false);
     });
 }
 
@@ -278,7 +360,15 @@ function removeCoupon() {
 
     fetch('api/cart.php', { method: 'POST', body: formData })
     .then(r => r.json())
-    .then(() => window.location.reload());
+    .then(d => {
+        if (d.success) {
+            updateCartSummaryDOM(d);
+            document.getElementById('couponCodeInput').value = '';
+            document.getElementById('cartCouponAppliedBox').style.display = 'none';
+            document.getElementById('cartCouponForm').style.display = 'flex';
+            showCartCouponAlert('Coupon removed from your order.', false);
+        }
+    });
 }
 </script>
 

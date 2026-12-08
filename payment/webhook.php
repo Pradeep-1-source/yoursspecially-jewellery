@@ -5,6 +5,7 @@
  */
 
 require_once __DIR__ . '/gateway.php';
+require_once __DIR__ . '/../includes/coupon_helper.php';
 
 $payload = file_get_contents('php://input');
 $signature = $_SERVER['HTTP_X_RAZORPAY_SIGNATURE'] ?? $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] ?? '';
@@ -38,6 +39,7 @@ try {
             if ($ord && $ord['payment_status'] !== 'Paid') {
                 $upd = $db->prepare("UPDATE orders SET payment_status = 'Paid', order_status = 'Confirmed', updated_at = NOW() WHERE id = ?");
                 $upd->execute([$ord['id']]);
+                markCouponUsageCompleted($db, (int)$ord['id']);
 
                 $itemsStmt = $db->prepare("SELECT product_id, variant_id, quantity FROM order_items WHERE order_id = ?");
                 $itemsStmt->execute([$ord['id']]);
@@ -52,6 +54,19 @@ try {
                         $stockStmt->execute([$item['quantity'], $item['product_id']]);
                     }
                 }
+            }
+        }
+    } elseif ($event === 'payment.failed') {
+        $paymentEntity = $data['payload']['payment']['entity'] ?? [];
+        $orderReceipt = $paymentEntity['notes']['receipt'] ?? ($paymentEntity['description'] ?? '');
+        if (!empty($orderReceipt)) {
+            $orderCheck = $db->prepare("SELECT id, payment_status FROM orders WHERE order_number = ?");
+            $orderCheck->execute([$orderReceipt]);
+            $ord = $orderCheck->fetch();
+            if ($ord && $ord['payment_status'] === 'Pending') {
+                $upd = $db->prepare("UPDATE orders SET payment_status = 'Failed', updated_at = NOW() WHERE id = ?");
+                $upd->execute([$ord['id']]);
+                releaseCouponUsage($db, (int)$ord['id']);
             }
         }
     }
